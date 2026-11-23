@@ -212,12 +212,18 @@ async function dbDo(mode, fn) {
     req.onsuccess = () => ok(req.result); req.onerror = () => ng(req.error);
   });
 }
+// iPad の Safari は File をそのまま保存すると再読み込み後に読めなくなるため、中身（ArrayBuffer）を保存する
+const loadErr = {};     // 種別 → 読めなかった理由
 async function loadBlobs() {
   for (const k of ['平日', '休日']) {
     try {
-      const b = await dbDo('readonly', s => s.get(k));
-      if (b) blobs[k] = URL.createObjectURL(b);
-    } catch (e) { /* 保存できない環境 */ }
+      const rec = await dbDo('readonly', s => s.get(k));
+      if (rec && rec.buf) blobs[k] = URL.createObjectURL(new Blob([rec.buf], { type: 'application/pdf' }));
+      else if (rec instanceof Blob) {   // 古い形（File のまま）。読めるか確かめる
+        const buf = await rec.arrayBuffer();
+        blobs[k] = URL.createObjectURL(new Blob([buf], { type: 'application/pdf' }));
+      } else if (localStorage.getItem(LS('saved.' + k))) loadErr[k] = '保存したデータが端末から消えています';
+    } catch (e) { loadErr[k] = '保存したデータを読めません（' + (e && e.name || e) + '）'; }
   }
 }
 
@@ -306,13 +312,21 @@ function renderFiles() {
     btn.onclick = () => inp.click();
     inp.onchange = async () => {
       const f = inp.files[0]; if (!f) return;
-      try { await dbDo('readwrite', s => s.put(f, k)); } catch (e) { alert('保存できませんでした: ' + e); return; }
-      if (blobs[k]) URL.revokeObjectURL(blobs[k]);
-      blobs[k] = URL.createObjectURL(f);
+      try {
+        const buf = await f.arrayBuffer();
+        if (navigator.storage && navigator.storage.persist) await navigator.storage.persist().catch(() => {});
+        await dbDo('readwrite', s => s.put({ buf, name: f.name, size: f.size, at: Date.now() }, k));
+        const back = await dbDo('readonly', s => s.get(k));   // 書けたか確かめる
+        if (!back || !back.buf || back.buf.byteLength !== f.size) throw new Error('書き込みを確認できません');
+        localStorage.setItem(LS('saved.' + k), String(Date.now()));
+        if (blobs[k]) URL.revokeObjectURL(blobs[k]);
+        blobs[k] = URL.createObjectURL(new Blob([buf], { type: 'application/pdf' }));
+        delete loadErr[k];
+      } catch (e) { alert('保存できませんでした: ' + (e && e.message || e)); return; }
       render();
     };
     const st = document.createElement('span'); st.className = 'info';
-    st.textContent = blobs[k] ? '読み込み済み' : '未読み込み';
+    st.textContent = blobs[k] ? '読み込み済み' : (loadErr[k] || '未読み込み');
     div.append(btn, inp, st); box.append(div);
   }
 }
